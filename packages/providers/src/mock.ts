@@ -67,8 +67,7 @@ export class MockModel implements LanguageModel {
     this.calls.push(request);
 
     const scripted = this.#responses.shift();
-    const reply =
-      scripted ?? this.#responder?.(request, callIndex) ?? this.#defaultReply(request);
+    const reply = scripted ?? this.#responder?.(request, callIndex) ?? this.#defaultReply(request);
     const normalised: MockReply = typeof reply === 'string' ? { text: reply } : reply;
 
     if (normalised.error) throw normalised.error;
