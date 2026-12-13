@@ -62,6 +62,22 @@ importers:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@22.20.8)(jiti@2.7.0)
 
+  packages/providers:
+    dependencies:
+      '@morrow/core':
+        specifier: workspace:*
+        version: link:../core
+      zod:
+        specifier: ^3.24.1
+        version: 3.25.76
+    devDependencies:
+      typescript:
+        specifier: ^5.7.2
+        version: 5.9.3
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.8)(jiti@2.7.0)
+
 packages:
 
   '@esbuild/aix-ppc64@0.28.2':
