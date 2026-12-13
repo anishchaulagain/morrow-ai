@@ -1,0 +1,502 @@
+// Morrow AI data model.
+//
+// The schema is organised around one idea: every AI decision must be
+// reconstructable after the fact. A Run owns an ordered list of Steps (the
+// trace), an Extraction holds the Fields a model claimed, and every Field
+// carries the EvidenceLinks and Verdicts that justify — or refute — it.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum RunStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+enum StepKind {
+  INGEST
+  EXTRACT
+  VALIDATE
+  GROUND
+  COORDINATE
+  JUDGE
+  CALIBRATE
+  DECIDE
+  RECOVER
+}
+
+enum StepStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+  SKIPPED
+}
+
+/// Which verification stage produced a Verdict. Stages run cheapest-first:
+/// a field rejected by DETERMINISTIC never reaches the judge model.
+enum VerdictStage {
+  DETERMINISTIC
+  GROUNDING
+  COORDINATE
+  JUDGE
+}
+
+enum VerdictOutcome {
+  PASS
+  WARN
+  FAIL
+  SUPPORTED
+  CONTRADICTED
+  UNSUPPORTED
+}
+
+/// How a claimed source quote was located in the real document text.
+/// NONE means the quote does not appear in the document at all — a fabricated
+/// citation, caught without spending a single judge token.
+enum EvidenceMatch {
+  EXACT
+  NORMALIZED
+  FUZZY
+  NONE
+}
+
+enum DecisionAction {
+  ACCEPT
+  CORRECT
+  REGENERATE
+  ESCALATE
+  REJECT
+}
+
+enum ReviewStatus {
+  PENDING
+  IN_REVIEW
+  RESOLVED
+  DISMISSED
+}
+
+enum EvalRunStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+}
+
+// ---------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------
+
+model Document {
+  id          String   @id @default(cuid())
+  filename    String
+  mimeType    String
+  /// Content hash, so repeated uploads of the same file reuse ingestion.
+  sha256      String   @unique
+  byteSize    Int
+  pageCount   Int      @default(0)
+  storagePath String
+  metadata    Json?
+  createdAt   DateTime @default(now())
+
+  pages     Page[]
+  runs      Run[]
+  evalCases EvalCase[]
+
+  @@index([createdAt])
+  @@map("documents")
+}
+
+model Page {
+  id         String   @id @default(cuid())
+  documentId String
+  /// Zero-based page index.
+  index      Int
+  /// Page dimensions in PDF points, the coordinate space all bboxes use.
+  width      Float
+  height     Float
+  /// Rendered raster used by the dashboard document viewer.
+  imagePath  String?
+  text       String   @default("")
+  createdAt  DateTime @default(now())
+
+  document Document       @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  spans    Span[]
+  evidence EvidenceLink[]
+
+  @@unique([documentId, index])
+  @@map("pages")
+}
+
+/// A word- or line-level piece of extracted text with its bounding box.
+/// Grounding searches these, so they are the ground truth the whole
+/// verification layer measures model claims against.
+model Span {
+  id     String @id @default(cuid())
+  pageId String
+  index  Int
+  text   String
+  x0     Float
+  y0     Float
+  x1     Float
+  y1     Float
+
+  page Page @relation(fields: [pageId], references: [id], onDelete: Cascade)
+
+  @@unique([pageId, index])
+  @@index([pageId])
+  @@map("spans")
+}
+
+// ---------------------------------------------------------------------------
+// Runs and traces
+// ---------------------------------------------------------------------------
+
+model Run {
+  id            String    @id @default(cuid())
+  /// Named pipeline this run executed, e.g. "document-extraction-v1".
+  pipeline      String
+  status        RunStatus @default(QUEUED)
+  documentId    String?
+  model         String
+  judgeModel    String?
+  promptVersion String?
+  policyVersion String?
+  /// Number of regeneration attempts the recovery policy spent.
+  attempts      Int       @default(0)
+  inputTokens   Int       @default(0)
+  outputTokens  Int       @default(0)
+  costUsd       Decimal   @default(0) @db.Decimal(12, 6)
+  latencyMs     Int?
+  error         String?
+  metadata      Json?
+  startedAt     DateTime  @default(now())
+  finishedAt    DateTime?
+
+  document    Document?    @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  steps       Step[]
+  extractions Extraction[]
+  decisions   Decision[]
+  reviewTasks ReviewTask[]
+  evalResults EvalResult[]
+
+  @@index([status, startedAt])
+  @@index([pipeline, startedAt])
+  @@map("runs")
+}
+
+/// One stage of a run. Together, a run's steps are its execution trace.
+model Step {
+  id            String     @id @default(cuid())
+  runId         String
+  /// Ordering within the run.
+  index         Int
+  kind          StepKind
+  status        StepStatus @default(RUNNING)
+  model         String?
+  promptVersion String?
+  input         Json?
+  output        Json?
+  error         String?
+  inputTokens   Int        @default(0)
+  outputTokens  Int        @default(0)
+  costUsd       Decimal    @default(0) @db.Decimal(12, 6)
+  latencyMs     Int?
+  startedAt     DateTime   @default(now())
+  finishedAt    DateTime?
+
+  run Run @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, index])
+  @@index([kind])
+  @@map("steps")
+}
+
+// ---------------------------------------------------------------------------
+// Extractions, fields, evidence, verdicts
+// ---------------------------------------------------------------------------
+
+model Extraction {
+  id            String   @id @default(cuid())
+  runId         String
+  schemaName    String
+  schemaVersion String
+  /// Exactly what the model returned, before any validation touched it.
+  raw           Json
+  /// True when `raw` conformed to the requested schema on the first attempt.
+  schemaValid   Boolean  @default(false)
+  createdAt     DateTime @default(now())
+
+  run    Run     @relation(fields: [runId], references: [id], onDelete: Cascade)
+  fields Field[]
+
+  @@index([runId])
+  @@map("extractions")
+}
+
+model Field {
+  id           String @id @default(cuid())
+  extractionId String
+  /// Dotted path into the extraction schema, e.g. "lineItems.3.amount".
+  path         String
+  value        Json?
+  /// Normalised string form, used for grounding comparisons.
+  valueText    String?
+  /// The passage the model claimed as its source.
+  sourceQuote  String?
+  /// The page the model claimed the value came from (zero-based).
+  claimedPage  Int?
+  /// Confidence as reported by the model — frequently overconfident, which is
+  /// exactly what calibration measures.
+  rawConfidence        Float?
+  /// Confidence after fusing every verification signal.
+  calibratedConfidence Float?
+
+  extraction  Extraction     @relation(fields: [extractionId], references: [id], onDelete: Cascade)
+  evidence    EvidenceLink[]
+  verdicts    Verdict[]
+  decisions   Decision[]
+  reviewTasks ReviewTask[]
+
+  @@unique([extractionId, path])
+  @@index([extractionId])
+  @@map("fields")
+}
+
+/// Where a field's claimed value was actually found in the document.
+model EvidenceLink {
+  id         String        @id @default(cuid())
+  fieldId    String
+  pageId     String?
+  matchKind  EvidenceMatch
+  /// 0..1 similarity between the claimed quote and the matched document text.
+  matchScore Float         @default(0)
+  /// Text as it appears in the document, not as the model reported it.
+  quote      String?
+  x0         Float?
+  y0         Float?
+  x1         Float?
+  y1         Float?
+  createdAt  DateTime      @default(now())
+
+  field Field @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+  page  Page? @relation(fields: [pageId], references: [id], onDelete: SetNull)
+
+  @@index([fieldId])
+  @@map("evidence_links")
+}
+
+model Verdict {
+  id        String         @id @default(cuid())
+  fieldId   String
+  stage     VerdictStage
+  outcome   VerdictOutcome
+  /// 0..1 strength of this stage's judgement.
+  score     Float?
+  /// Human-readable justification, surfaced directly in the dashboard.
+  reason    String?
+  /// Set when a judge model produced the verdict; null for deterministic ones.
+  model     String?
+  detail    Json?
+  createdAt DateTime       @default(now())
+
+  field Field @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+
+  @@unique([fieldId, stage])
+  @@index([stage, outcome])
+  @@map("verdicts")
+}
+
+// ---------------------------------------------------------------------------
+// Decisions and human review
+// ---------------------------------------------------------------------------
+
+model Decision {
+  id            String         @id @default(cuid())
+  runId         String
+  /// Null for a run-level decision, set for a per-field one.
+  fieldId       String?
+  action        DecisionAction
+  confidence    Float?
+  reason        String?
+  policyVersion String?
+  /// Which recovery attempt produced this decision.
+  attempt       Int            @default(0)
+  createdAt     DateTime       @default(now())
+
+  run   Run    @relation(fields: [runId], references: [id], onDelete: Cascade)
+  field Field? @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+
+  @@index([runId])
+  @@index([action, createdAt])
+  @@map("decisions")
+}
+
+model ReviewTask {
+  id             String       @id @default(cuid())
+  runId          String
+  fieldId        String?
+  status         ReviewStatus @default(PENDING)
+  reason         String?
+  assignee       String?
+  /// What the reviewer decided the value should be — the label that feeds
+  /// straight back into the evaluation datasets.
+  correctedValue Json?
+  notes          String?
+  createdAt      DateTime     @default(now())
+  resolvedAt     DateTime?
+
+  run   Run    @relation(fields: [runId], references: [id], onDelete: Cascade)
+  field Field? @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@map("review_tasks")
+}
+
+// ---------------------------------------------------------------------------
+// Prompts
+// ---------------------------------------------------------------------------
+
+model PromptVersion {
+  id        String   @id @default(cuid())
+  name      String
+  version   String
+  /// Hash of `template`, so an edited prompt can never silently reuse a
+  /// version label when comparing results across runs.
+  hash      String
+  template  String
+  notes     String?
+  createdAt DateTime @default(now())
+
+  @@unique([name, version])
+  @@index([name])
+  @@map("prompt_versions")
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation and regression testing
+// ---------------------------------------------------------------------------
+
+model EvalDataset {
+  id          String   @id @default(cuid())
+  name        String
+  version     String
+  description String?
+  createdAt   DateTime @default(now())
+
+  cases EvalCase[]
+  runs  EvalRun[]
+
+  @@unique([name, version])
+  @@map("eval_datasets")
+}
+
+model EvalCase {
+  id         String   @id @default(cuid())
+  datasetId  String
+  documentId String?
+  /// Gold answer for this case.
+  expected   Json
+  labels     String[] @default([])
+  notes      String?
+  createdAt  DateTime @default(now())
+
+  dataset  EvalDataset  @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+  document Document?    @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  results  EvalResult[]
+
+  @@index([datasetId])
+  @@map("eval_cases")
+}
+
+model EvalRun {
+  id            String        @id @default(cuid())
+  datasetId     String
+  status        EvalRunStatus @default(QUEUED)
+  model         String
+  judgeModel    String?
+  promptVersion String?
+  policyVersion String?
+  /// The EvalRun this one is compared against. A regression gate fails CI when
+  /// reliability drops relative to this baseline.
+  baselineId    String?
+  label         String?
+
+  // Aggregate metrics, denormalised for fast dashboard reads.
+  caseCount         Int     @default(0)
+  accuracy          Float?
+  hallucinationRate Float?
+  escalationRate    Float?
+  /// Expected Calibration Error — how far stated confidence sits from observed
+  /// accuracy. The number that makes "90% confident" mean something.
+  ece               Float?
+  brier             Float?
+  p50LatencyMs      Int?
+  p95LatencyMs      Int?
+  totalCostUsd      Decimal @default(0) @db.Decimal(12, 6)
+
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+
+  dataset  EvalDataset  @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+  baseline EvalRun?     @relation("EvalBaseline", fields: [baselineId], references: [id], onDelete: SetNull)
+  derived  EvalRun[]    @relation("EvalBaseline")
+  results  EvalResult[]
+
+  @@index([datasetId, startedAt])
+  @@map("eval_runs")
+}
+
+model EvalResult {
+  id        String  @id @default(cuid())
+  evalRunId String
+  caseId    String
+  runId     String?
+  passed    Boolean @default(false)
+  score     Float?
+  metrics   Json?
+  diff      Json?
+
+  evalRun EvalRun  @relation(fields: [evalRunId], references: [id], onDelete: Cascade)
+  case    EvalCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  run     Run?     @relation(fields: [runId], references: [id], onDelete: SetNull)
+
+  @@unique([evalRunId, caseId])
+  @@index([evalRunId])
+  @@map("eval_results")
+}
+
+// ---------------------------------------------------------------------------
+// Embeddings (pgvector)
+// ---------------------------------------------------------------------------
+
+/// Vector store for retrieval. Prisma cannot express similarity search, so
+/// queries against `embedding` go through raw SQL in @morrow/db.
+model Embedding {
+  id        String                      @id @default(cuid())
+  /// What was embedded, e.g. "span" | "page" | "eval_case".
+  ownerType String
+  ownerId   String
+  model     String
+  content   String
+  embedding Unsupported("vector(768)")?
+  createdAt DateTime                    @default(now())
+
+  @@unique([ownerType, ownerId, model])
+  @@index([ownerType])
+  @@map("embeddings")
+}

@@ -1,0 +1,12 @@
+# Keep line endings LF in the repository on every platform. Without this,
+# Windows checkouts commit CRLF and CI diffs become unreadable noise.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.pdf binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+
+pnpm-lock.yaml linguist-generated=true -diff

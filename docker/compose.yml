@@ -1,0 +1,23 @@
+name: morrow-ai
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: morrow-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: morrow
+      POSTGRES_PASSWORD: morrow
+      POSTGRES_DB: morrow
+    ports:
+      - '5433:5432'
+    volumes:
+      - morrow-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U morrow -d morrow']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  morrow-pgdata:
