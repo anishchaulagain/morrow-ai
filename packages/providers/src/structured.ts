@@ -43,7 +43,10 @@ export function extractJson(text: string): string | null {
   return null;
 }
 
-export interface StructuredRequest<T extends z.ZodTypeAny> extends Omit<GenerateRequest, 'messages'> {
+export interface StructuredRequest<T extends z.ZodTypeAny> extends Omit<
+  GenerateRequest,
+  'messages'
+> {
   model: LanguageModel;
   schema: T;
   messages: Message[];
